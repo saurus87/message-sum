@@ -96,6 +96,7 @@ class Summarizer:
                 chat_title = getattr(msg.chat, 'title', 'Unknown') if hasattr(msg, 'chat') else 'Unknown'
                 content = getattr(msg, 'message', '') or ''
                 if not content:
+                    logger.debug("Пропущено сообщение %d: нет content", msg.id)
                     continue
 
                 # Определить тип чата
@@ -124,6 +125,18 @@ class Summarizer:
             new_msgs = [m for m in all_new if m["telegram_id"] in telegram_ids]
             old_msgs = [m for m in all_old if m["telegram_id"] in telegram_ids]
 
+            # Детальное логирование по чатам
+            from collections import Counter
+            new_by_chat = Counter(m.get("chat_id", 0) for m in new_msgs)
+            old_by_chat = Counter(m.get("chat_id", 0) for m in old_msgs)
+            telegram_by_chat = Counter()
+            for m in telegram_msgs:
+                raw_chat_id = m.chat_id if hasattr(m, 'chat_id') else (m.chat.id if hasattr(m.chat, 'id') else 0)
+                telegram_by_chat[normalize_channel_id(raw_chat_id)] += 1
+            
+            logger.info("Telegram: %s | New: %s | Old: %s", 
+                       dict(telegram_by_chat), dict(new_by_chat), dict(old_by_chat))
+
             # 5. Финальный список: new + old, сортировка от старых к новым
             # Ограничить ОБЩЕЕ количество сообщений НА КАЖДЫЙ ЧАТ по msg_count
             if msg_count:
@@ -134,10 +147,10 @@ class Summarizer:
                     chat_counts = Counter()
                     filtered_new = []
                     for m in new_msgs:
-                        chat_title = m.get("chat_title", "")
-                        if chat_counts[chat_title] < msg_count:
+                        chat_id = m.get("chat_id", 0)
+                        if chat_counts[chat_id] < msg_count:
                             filtered_new.append(m)
-                            chat_counts[chat_title] += 1
+                            chat_counts[chat_id] += 1
                     messages = filtered_new
                     if not messages:
                         await self.client.send_message(
@@ -154,15 +167,16 @@ class Summarizer:
                     chat_counts = Counter()
                     filtered = []
                     for m in combined:
-                        chat_title = m.get("chat_title", "")
-                        if chat_counts[chat_title] < msg_count:
+                        chat_id = m.get("chat_id", 0)
+                        if chat_counts[chat_id] < msg_count:
                             filtered.append(m)
-                            chat_counts[chat_title] += 1
+                            chat_counts[chat_id] += 1
                     messages = filtered
                     
                     # Логирование для отладки
-                    logger.info("Фильтрация: combined=%d, filtered=%d, chat_counts=%s", 
-                               len(combined), len(filtered), dict(chat_counts))
+                    filtered_by_chat = Counter(m.get("chat_id", 0) for m in filtered)
+                    logger.info("Фильтрация: combined=%d, filtered=%d, per_chat=%s, filtered_by_chat=%s", 
+                               len(combined), len(filtered), dict(chat_counts), dict(filtered_by_chat))
             else:
                 # Без ограничения — берём всё
                 if only_unread:
@@ -187,12 +201,13 @@ class Summarizer:
             # 6. Сформировать текст для LLM (ТОЛЬКО новые, сгруппированные по чатам)
             chat_titles = list({m.get("chat_title", "Unknown") for m in messages})
 
-            # Группируем новые сообщения по чатам
+            # Группируем новые сообщения по чатам (по chat_id — надёжнее чем по title)
             from collections import defaultdict
             by_chat = defaultdict(list)
             for msg in new_msgs:
+                chat_id = msg.get("chat_id", 0)
                 chat_title = msg.get("chat_title", "Unknown")
-                by_chat[chat_title].append(msg)
+                by_chat[chat_id].append((chat_title, msg))
 
             # 7. LLM ТОЛЬКО для new — один запрос на чат
             llm_summaries = {}
@@ -219,7 +234,10 @@ class Summarizer:
                 detail = detail_map.get(fmt, "medium")
 
                 # Отправляем запрос на каждый чат отдельно
-                for chat_title, chat_msgs in by_chat.items():
+                for chat_id, chat_title_msg_pairs in by_chat.items():
+                    chat_title = chat_title_msg_pairs[0][0]  # Первый title в группе
+                    chat_msgs = [msg for _, msg in chat_title_msg_pairs]
+                    
                     logger.info(
                         "Вызов GigaChat API для чата '%s' (%d сообщений, detail: %s)",
                         chat_title, len(chat_msgs), detail
